@@ -77,6 +77,8 @@ def ensure_fresh(
     def stale(k: str) -> bool:
         if cov.get(k) and not cov[k].get("complete"):  # 最近一次没读完（预算打断）：不管多新都要补（#116 第二轮审查）
             return True
+        if cov.get(k) and (cov[k].get("context") or {}).get("empty") is False:  # 非空编成读出的旧属性受编成加成影响，统一改按空编成重扫
+            return True
         at = (cov.get(k) or {}).get("scanned_at")
         try:
             return at is None or now - datetime.strptime(at, "%Y-%m-%d %H:%M:%S") > STALE_AFTER

@@ -714,7 +714,7 @@ def read_card_dialog(img: MatLike, region: tuple[int, int, int, int] = REMOVAL_G
     """
     from hiro.vision.ocr import ocr_boxes
 
-    cards = read_card_grid(img, region)
+    cards = read_card_grid(img, region, geometry="dialog")
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     px = [_cursor_px(hsv, c["rect"]) for c in cards]
     need = CURSOR_MIN_PX_118 * ((cards[0]["rect"][2] / 118) ** 2 if cards else 1)
@@ -727,6 +727,15 @@ def read_card_dialog(img: MatLike, region: tuple[int, int, int, int] = REMOVAL_G
     agree = None
     if cell is not None and cell["card_id"] and detail is not None:
         agree = cell["card_id"] == detail["card_id"] and cell["upgrade"] in (detail["upgrade"], None)
+    if (
+        cell is not None
+        and cell["card_id"] is None
+        and not cell.get("dimmed")
+        and detail is not None
+        and cell.get("rect")
+    ):
+        cx, cy, cw, ch = cell["rect"]
+        learn_grid_card(img[cy : cy + ch, cx : cx + cw], detail["card_id"])
     if agree is False:
         chosen = None
     elif detail is not None:
@@ -1136,6 +1145,184 @@ def grid_art_scores(crop) -> list[tuple[str, float]]:
     return sorted(best.items(), key=lambda kv: -kv[1])
 
 
+DETAIL_BOX_WIDE = (155, 95, 720, 200)  # 一览 / 弹窗顶部详情栏卡名区（放宽 40px 兼容布局微偏，仍在效果正文之上）
+LEARNED_CARDS_FILE = "learned-card-thumbs.json"
+LEARNED_ART_MIN = 0.72  # 已学习新卡缩略图与当前卡格余弦相关下限（实机同卡通常 ≥0.90，不同卡 ≤0.55）
+LEARNED_ART_MARGIN = 0.08  # 至少领先次佳已学习卡与静态图库最高分这么多，不劫持已知卡
+_LEARNED_CARDS: dict[str, np.ndarray] | None = None
+_LEARNED_CARDS_PATH: Path | None = None
+
+
+def selected_grid_cell(img: MatLike, cards: list[dict]) -> int | None:
+    """卡格里当前被橙色角框选中的格子下标（同 read_card_dialog）；无或超过一个时 None。"""
+    if not cards or not isinstance(img, np.ndarray) or img.ndim != 3:
+        return None
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    px = [_cursor_px(hsv, c["rect"]) for c in cards if c.get("rect")]
+    if len(px) != len(cards):
+        return None
+    need = CURSOR_MIN_PX_118 * ((cards[0]["rect"][2] / 118) ** 2)
+    hot = [i for i, v in enumerate(px) if v >= need]
+    return hot[0] if len(hot) == 1 else None
+
+
+def _match_detail_boxes(boxes, candidates: set[str] | None = None) -> dict | None:
+    """从详情栏 OCR 框（按行从上到下、同行从左到右）解析主数据技能卡；同行优先试较长拼接，避免把「卡名」和「+」拆丢。"""
+    if not boxes:
+        return None
+    ordered = sorted(boxes, key=lambda item: ((item[2][1] + item[2][3]) // 2, item[2][0]))
+    rows: list[list[tuple[str, tuple[int, int, int, int]]]] = []
+    for text, _, b in ordered:
+        t = str(text).strip()
+        if not t:
+            continue
+        cy = (b[1] + b[3]) // 2
+        if rows and abs(((rows[-1][0][1][1] + rows[-1][0][1][3]) // 2) - cy) <= 18:
+            rows[-1].append((t, b))
+        else:
+            rows.append([(t, b)])
+    for row in rows:
+        row.sort(key=lambda item: item[1][0])
+        parts = [t for t, _ in row]
+        n = len(parts)
+        for span in range(n, 0, -1):
+            for i in range(n - span + 1):
+                joined = "".join(parts[i : i + span])
+                for cand in (joined, joined[1:] if len(joined) >= 3 else ""):
+                    if cand and (hit := card_from_name(cand, candidates)) is not None:
+                        return hit
+    return None
+
+
+def read_detail_card(
+    img: MatLike,
+    candidates: set[str] | None = None,
+    detail_box: tuple[int, int, int, int] = DETAIL_BOX,
+) -> dict | None:
+    """读「所持スキルカード」一览或选卡弹窗顶部详情栏里的卡名（含「+」强化次数）→ {card_id, name, upgrade} | None。"""
+    from hiro.vision.ocr import ocr_boxes
+
+    boxes_to_try = (detail_box, DETAIL_BOX_WIDE) if detail_box == DETAIL_BOX else (detail_box,)
+    for x1, y1, x2, y2 in boxes_to_try:
+        crop = img[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        if (hit := _match_detail_boxes(ocr_boxes(crop), candidates)) is not None:
+            return hit
+    return None
+
+
+def _learned_cards_path(home: Path | None = None) -> Path | None:
+    try:
+        if home is not None:
+            return Path(home) / LEARNED_CARDS_FILE
+        from hiro.cli.home import hiro_home
+
+        return Path(hiro_home()) / LEARNED_CARDS_FILE
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_learned_cards(home: Path | None = None) -> dict[str, np.ndarray]:
+    global _LEARNED_CARDS, _LEARNED_CARDS_PATH
+    p = _learned_cards_path(home)
+    if home is None and _LEARNED_CARDS is not None and _LEARNED_CARDS_PATH == p:
+        return _LEARNED_CARDS
+    import base64
+    import binascii
+    import json
+
+    dim = GRID_ART_SIZE * GRID_ART_SIZE
+    out: dict[str, np.ndarray] = {}
+    if p is not None and p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            cards_map = raw.get("cards") if isinstance(raw, dict) else None
+            if isinstance(cards_map, dict):
+                for cid, entry in cards_map.items():
+                    if not isinstance(cid, str) or not isinstance(entry, dict) or not isinstance(entry.get("vec"), str):
+                        continue
+                    try:
+                        v = np.frombuffer(base64.b64decode(entry["vec"], validate=True), np.float32)
+                    except (binascii.Error, ValueError):
+                        continue
+                    if v.size == dim and np.isfinite(v).all():
+                        out[cid] = v.copy()
+        except (OSError, ValueError) as e:
+            logger.info("读取已学习技能卡缩略图失败，按空表处理：%s", e)
+    if home is None:
+        _LEARNED_CARDS = out
+        _LEARNED_CARDS_PATH = p
+    return out
+
+
+def learn_grid_card(crop: MatLike, card_id: str, *, home: Path | None = None) -> bool:
+    """将静态图库缺失的新技能卡缩略图向量持久化到 HIRO_HOME/learned-card-thumbs.json，后续网格识别直接命中。"""
+    import base64
+    import json
+    import time
+
+    from hiro import master
+
+    if not card_id or not isinstance(crop, np.ndarray) or crop.ndim != 3 or crop.shape[0] < 32 or crop.shape[1] < 32:
+        return False
+    if master.card(card_id, 0) is None:
+        return False
+    vec = _grid_norm(crop)
+    if not np.isfinite(vec).all():
+        return False
+    table = _load_learned_cards(home)
+    table[card_id] = vec.copy()
+    p = _learned_cards_path(home)
+    if p is None:
+        return True
+    try:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (FileNotFoundError, ValueError):
+            data = {}
+        cards_map = data.get("cards")
+        if not isinstance(cards_map, dict):
+            cards_map = {}
+        cards_map[card_id] = {
+            "vec": base64.b64encode(np.asarray(vec, np.float32).tobytes()).decode("ascii"),
+            "at": time.time(),
+        }
+        data["version"] = 1
+        data["cards"] = cards_map
+        from hiro.state.idol_locks import _write_atomic
+
+        _write_atomic(p, data)
+    except OSError as e:
+        logger.info("写入已学习技能卡缩略图 %s 失败（仅保留内存）：%s", card_id, e)
+    return True
+
+
+def _match_learned_card(crop: MatLike, art: list[tuple[str, float]] | None = None):
+    """静态图库未认出时，用已学习的新卡缩略图向量匹配（要求高相关且明显高于静态图库最高分，不劫持已知卡）。"""
+    from hiro import master
+
+    table = _load_learned_cards()
+    if not table or not isinstance(crop, np.ndarray) or crop.ndim != 3 or crop.shape[0] < 32 or crop.shape[1] < 32:
+        return None
+    q = _grid_norm(crop)
+    scores = sorted(((cid, float(vec @ q)) for cid, vec in table.items()), key=lambda kv: -kv[1])
+    best_id, best_score = scores[0]
+    if best_score < LEARNED_ART_MIN:
+        return None
+    second_learned = scores[1][1] if len(scores) > 1 else -1.0
+    if best_score - second_learned < LEARNED_ART_MARGIN:
+        return None
+    if art is None:
+        art = grid_art_scores(crop)
+    best_known = art[0][1] if art else 0.0
+    if best_score - best_known < LEARNED_ART_MARGIN:
+        return None
+    return master.card(best_id, 0)
+
+
 def match_grid_card(crop):
     """卡格缩略图认卡：卡面图库票数（hiro.vision.card_db，同 KAA match_card_region）为主，票数临界（≤3 票或并列）时用卡图相关核对。
     Windows 上同一帧票数常比 Mac 少 1：仕草の基本 2:2:2 平票、定制过的 えいえいおー+ 2:2（Mac 3:2 却认成 アイドル魂，卡图完全不像）。
@@ -1152,7 +1339,7 @@ def match_grid_card(crop):
         votes[a] = votes.get(a, 0) + r.votes
         dist[a] = min(dist.get(a, float("inf")), r.distance)
     if not votes:
-        return None
+        return _match_learned_card(crop)
     ranked = sorted(votes, key=lambda b: (-votes[b], dist[b]))
     top = votes[ranked[0]]
     second = votes[ranked[1]] if len(ranked) > 1 else 0
@@ -1186,7 +1373,9 @@ def match_grid_card(crop):
         # 全对，没有认错 / 认丢的。余量小：同一格另一帧 2:2 平票仍是 None（删卡拼接时由另一屏补上）
         return master.card_by_asset(ranked[0])
     if top < card_db.MIN_VOTES:
-        return None
+        return _match_learned_card(crop, art)
+    if (learned := _match_learned_card(crop, art)) is not None:
+        return learned
     if not art:  # 没有卡图素材：按 KAA 原规则（并列时按特征距离排第一的）
         return master.card_by_asset(ranked[0])
     corr = dict(art)

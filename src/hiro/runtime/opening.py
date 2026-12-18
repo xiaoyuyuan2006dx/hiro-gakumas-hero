@@ -515,7 +515,7 @@ def step2(
     def next_step(f):
         if nav.find(f, "Produce.TextStepIndicator3") is not None:
             return True
-        if nav.find(f, "Produce.TextRentAvailable") is not None and _rent_tip_is_memory(f):
+        if _is_rent_available(f) and _rent_tip_is_memory(f):
             # N207：第 2 步点次へ后页面换得慢（Windows 9 秒），过了 STEP1_RETAP_S 又点一下，落在第 3 步的次へ上，
             # 弹出回忆的「レンタル可能（レンタルメモリーを編成せず…）」→ 已经到第 3 步：点キャンセル关掉，回忆核对交给 step3。
             # 框里读不到「メモリー」（比如是支援卡的租借提示）就不当成已翻页，照原来等第 3 步指示器
@@ -529,6 +529,44 @@ def step2(
         return None
 
     rt.drive(next_step, STEP_TIMEOUT, "第 2 步点次へ", progress_text="支援卡确认后进入回忆编成")
+
+
+RENT_AVAILABLE_TITLE = "レンタル可能"
+RENT_AVAILABLE_BODY_HINTS = ("レンタルメモリーを編成せず", "メモリーレンタル回数", "残りレンタル回数")
+RENT_CONFIRM_RETAP_S = 2.0  # 「レンタル可能」弹窗点了右下「次へ」后，这么久内不再连点（等框关闭）
+
+
+def _is_rent_available(f) -> bool:
+    """是「レンタル可能」弹窗：优先匹配模板 Produce.TextRentAvailable；DMM 实机模板分实测 0.767–0.7998（略低于 0.80 阈值），
+    回退到弹窗标题 / 正文 OCR（要求 has_dialog 且非危险框，避免普通第 3 步底部的「本日レンタル可能回数」误触发）。"""
+    if nav.find(f, "Produce.TextRentAvailable") is not None:
+        return True
+    if not getattr(f, "has_dialog", False):
+        return False
+    d = f.dialog or {}
+    if d.get("danger"):
+        return False
+    title = (d.get("title") or "").replace(" ", "")
+    body = (d.get("body") or "").replace(" ", "")
+    return RENT_AVAILABLE_TITLE in title or any(w in body for w in RENT_AVAILABLE_BODY_HINTS)
+
+
+def _rent_available_confirm(f) -> tuple[int, int] | None:
+    """「レンタル可能」弹窗右下橙色「次へ」按钮位置：先匹配模板 Produce.RentAvailableConfirmButton，
+    未命中时回退 OCR（只认右半屏底部 x>360, y>1100 的「次へ」，绝不点左侧「キャンセル」或背景第 3 步「次へ」）。"""
+    if (m := nav.find(f, "Produce.RentAvailableConfirmButton")) is not None:
+        return (int(m.rect.center.x), int(m.rect.center.y))
+    for t in getattr(f, "texts", None) or ():
+        txt = _norm(t.text)
+        if (
+            "次へ" in txt
+            and "キャンセル" not in txt
+            and t.rect.center.x > 360
+            and t.rect.center.y > 1100
+            and t.rect.w < 220
+        ):
+            return (int(t.rect.center.x), int(t.rect.center.y))
+    return None
 
 
 def _rent_tip_is_memory(f) -> bool:
@@ -565,6 +603,7 @@ def step3(rt, *, set_no: int | None, plan: dict | None = None) -> None:
     )
 
     want = len(((plan or {}).get("memory") or {}).get("chosen") or [])
+    rent_tap = {"last": None}
 
     def next_step(f):
         if nav.find(f, "Produce.TextStepIndicator4Or2") is not None:
@@ -583,9 +622,13 @@ def step3(rt, *, set_no: int | None, plan: dict | None = None) -> None:
             raise ResumeBlocked(
                 f"第 3 步回忆格有空的（方案要 {want or '?'} 份），游戏问「このまま編成を完了」：点了キャンセル，不开局"
             )
-        if nav.find(f, "Produce.TextRentAvailable") is not None:
-            if (m := nav.find(f, "Produce.RentAvailableConfirmButton")) is not None:
-                nav.tap_match(rt, m)
+        if _is_rent_available(f):
+            if (pos := _rent_available_confirm(f)) is not None:
+                now = rt.clock()
+                if rent_tap["last"] is None or now - rent_tap["last"] >= RENT_CONFIRM_RETAP_S:
+                    logger.info("第 3 步：弹「レンタル可能」，点「次へ」 %s", pos)
+                    rt.device.tap(*pos)
+                    rent_tap["last"] = now
         elif (m := nav.find(f, "Produce.Step3.ButtonNext")) is not None:
             _tap_next_once(rt, f, "Produce.TextStepIndicator3", m, 3)
         return None

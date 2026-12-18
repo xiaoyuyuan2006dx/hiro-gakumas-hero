@@ -12,10 +12,11 @@ import cv2
 import numpy as np
 from cv2.typing import MatLike
 
-TITLE_BAND = (0, 25, 300, 90)  # 左上标题气泡（x1, y1, x2, y2）：「✦ 移動」
+TITLE_BAND = (0, 25, 360, 90)  # 左上标题气泡（x1, y1, x2, y2）：「✦ 移動」或「✦ 保留へ移動」
 BUTTON_BAND = (220, 1110, 640, 1210)  # 底部按钮「✔ 移動」（实机中心约 (360,1158)）
 BUBBLE_BOX = (100, 42, 260, 72)  # 气泡里文字右边的空白：浅色、低饱和
-BUBBLE_MIN = 0.7
+# 5 字标题（如「保留へ移動」）会占用一部分 BUBBLE_BOX，实测浅色占比约 0.69，故放宽到 0.55
+BUBBLE_MIN = 0.55
 MOVE = "移動"
 
 
@@ -55,6 +56,17 @@ def is_card_move(img: MatLike) -> bool:
 MOVE_RE = re.compile(r"exam_card_move-p_card_search-([\w-]*?)-select-(\d+)_(\d+)")
 DEST = {"hand": "hand", "hold": "hold", "deck_first": "deck_top", "grave": "grave", "lost": "lost"}
 TEXT_DEST = (("手札に移動", "hand"), ("保留に移動", "hold"), ("山札の一番上に移動", "deck_top"), ("除外", "lost"))
+TITLE_DEST = (("保留", "hold"), ("手札", "hand"), ("山札", "deck_top"), ("捨札", "grave"), ("除外", "lost"))
+
+
+def dest_from_title(t: str | None) -> str | None:
+    """从移动页标题（如「保留へ移動」「手札へ移動」）推断目的地；仅写「移動」时返回 None。"""
+    if not t:
+        return None
+    for key, dest in TITLE_DEST:
+        if key in t:
+            return dest
+    return None
 
 
 def spec_from_effects(effect_ids) -> tuple[str | None, int] | None:

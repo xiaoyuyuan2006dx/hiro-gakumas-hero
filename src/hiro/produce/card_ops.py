@@ -101,7 +101,7 @@ def read_loaded(
         return sum(c.get("card_id") is None for c in dd["cards"])
 
     t0, stall, waited = clock(), 0, False
-    while unknown(d) and stall < CARD_ART_STALL and clock() - t0 < timeout:
+    while (not d["cards"] or unknown(d)) and stall < CARD_ART_STALL and clock() - t0 < timeout:
         sleep(CARD_ART_POLL)
         waited = True
         im2 = shoot()

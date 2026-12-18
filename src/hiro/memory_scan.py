@@ -156,11 +156,26 @@ def not_empty_note(where: dict | None) -> str | None:
 
 
 def _formation_rows() -> list[dict]:
-    """资料库里最新的编成快照（挑空编成用）；读不到就当没有（照旧从当前编成进）。"""
+    """资料库里最新的编成快照（挑空编成用）；若最新快照是不完整的部分读取（如 prepare_start 只读到第一个空位），
+    则以最近一次完整快照为底、按时间叠加后续部分快照，避免丢掉高位空编成。读不到就当没有（照旧从当前编成进）。"""
     try:
         from hiro.cli.store import open_store
 
-        return open_store().latest("formations")[1]
+        st = open_store()
+        meta, rows = st.latest("formations")
+        if not meta or meta.get("complete") is True:
+            return rows
+        hist = st.history("formations")
+        base_idx = next((i for i, h in enumerate(hist) if h.get("complete") is True), None)
+        if base_idx is None:
+            return rows
+        merged: dict[tuple, dict] = {}
+        for h in reversed(hist[: base_idx + 1]):
+            sid = h["snapshot"]
+            for (d,) in st.db.execute("SELECT data FROM rows WHERE snapshot_id=? ORDER BY idx", (sid,)):
+                r = json.loads(d)
+                merged[(r.get("mode"), r.get("kind"), r.get("set"))] = r
+        return list(merged.values())
     except Exception as e:  # noqa: BLE001  资料库不可用不影响扫描
         logging.getLogger(__name__).info("读不到编成快照，不挑空编成：%s", e)
         return []

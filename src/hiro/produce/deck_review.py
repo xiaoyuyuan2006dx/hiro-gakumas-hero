@@ -126,7 +126,11 @@ def review_deck(*, shoot: Callable, click: Callable[[int, int], None], swipe: Ca
         return out
     sleep(0.6)  # 入场动画
     imgs = [shoot()]
-    reads = [read_deck_list(imgs[0])]
+    reads = [
+        _probe_unknown_cells(
+            imgs[0], read_deck_list(imgs[0]), shoot=shoot, click=click, sleep=sleep, is_deck_list=is_deck_list
+        )
+    ]
     page = reads[0]
     if page.get("deck") is None:  # 一屏不全：往下滑着每屏截一张（停稳后），读完就拼，拼出整副或滑不动了就停
         for _ in range(MAX_SCREENS - 1):
@@ -135,7 +139,11 @@ def review_deck(*, shoot: Callable, click: Callable[[int, int], None], swipe: Ca
             if _view_diff(imgs[-1], im) < SAME_SCREEN_DIFF:
                 break
             imgs.append(im)
-            reads.append(read_deck_list(im))
+            reads.append(
+                _probe_unknown_cells(
+                    im, read_deck_list(im), shoot=shoot, click=click, sleep=sleep, is_deck_list=is_deck_list
+                )
+            )
             page = merge_screens(reads)
             if page.get("deck") is not None:
                 break
@@ -146,7 +154,11 @@ def review_deck(*, shoot: Callable, click: Callable[[int, int], None], swipe: Ca
         first = "；".join(page.get("problems") or [])
         top, bottom = _top_and_bottom(shoot, swipe, sleep, clock)
         imgs += [top, bottom]
-        retry = merge_deck_pages(read_deck_list(top), read_deck_list(bottom))
+        top_r = read_deck_list(top)
+        bot_r = _probe_unknown_cells(
+            bottom, read_deck_list(bottom), shoot=shoot, click=click, sleep=sleep, is_deck_list=is_deck_list
+        )
+        retry = merge_deck_pages(top_r, bot_r)
         if retry.get("deck") is not None and len(retry["deck"]) == size:
             out["problems"].append(f"逐屏拼接不对（{first}），按标签 {size} 张回到顶 / 滑到底重读，按行号拼对了")
             page = retry
@@ -163,6 +175,101 @@ def review_deck(*, shoot: Callable, click: Callable[[int, int], None], swipe: Ca
     if not out["closed"]:
         out["problems"].append("牌组一览没关掉")
     return out
+
+
+PROBE_UNKNOWN_MAX = 6  # 单屏认不出超过这么多格（多半画面还在加载），不盲点
+PROBE_SETTLE = 0.35  # 点开卡格等顶部详情栏刷新
+PROBE_CHECKS = 3  # 每格最多看这么多次详情栏
+PROBE_DETAIL_DIFF = 1.5  # 没检测到橙色角框时，详情栏像素变化达到这个值才认为切到了新卡
+
+
+def _detail_diff(a, b) -> float:
+    from hiro.vision.deck import DETAIL_BOX_WIDE
+
+    import cv2
+    import numpy as np
+
+    x1, y1, x2, y2 = DETAIL_BOX_WIDE
+    ga, gb = (cv2.cvtColor(i[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32) for i in (a, b))
+    return float(np.abs(ga - gb).mean())
+
+
+def _probe_unknown_cells(im, page: dict, *, shoot, click, sleep, is_deck_list) -> dict:
+    """一览页有卡格图库认不出（如新卡固有技能卡不在旧图库）时，逐格点击读顶部详情栏 OCR 补全，并学习缩略图。
+    全认出时不做任何点击；点完重算 _finish。"""
+    import logging
+
+    import numpy as np
+
+    from hiro.vision.deck import (
+        _clamp_upgrade,
+        _customized,
+        _finish,
+        _plus,
+        learn_grid_card,
+        match_grid_card,
+        read_detail_card,
+        selected_grid_cell,
+    )
+
+    cards = page.get("cards") or []
+    unknown = [c for c in cards if c.get("card_id") is None and c.get("center") and c.get("rect")]
+    if not unknown or len(unknown) > PROBE_UNKNOWN_MAX:
+        return page
+    if not isinstance(im, np.ndarray) or im.ndim != 3 or im.shape[0] < 400 or im.shape[1] < 720:
+        return page
+    log = logging.getLogger(__name__)
+    prev_detail_img = None
+    changed = False
+    for c in unknown:
+        x, y, w, h = c["rect"]
+        crop = im[y : y + h, x : x + w]
+        card = match_grid_card(crop)
+        if card is not None:
+            c["card_id"] = card._id
+            c["name"] = card.name
+            c["upgrade"] = _clamp_upgrade(card._id, _plus(crop))
+            c["customized"] = _customized(crop)
+            changed = True
+            continue
+        click(*c["center"])
+        detail = None
+        for attempt in range(PROBE_CHECKS):
+            sleep(PROBE_SETTLE)
+            im2 = shoot()
+            if not is_deck_list(im2):
+                break
+            sel = selected_grid_cell(im2, cards)
+            if sel is not None and sel != c["index"]:
+                if attempt == 0:
+                    click(*c["center"])
+                continue
+            if sel is None and prev_detail_img is not None and _detail_diff(prev_detail_img, im2) < PROBE_DETAIL_DIFF:
+                if attempt == 0:
+                    click(*c["center"])
+                continue
+            detail = read_detail_card(im2)
+            if detail is not None:
+                prev_detail_img = im2
+                break
+        if detail is None:
+            continue
+        c["card_id"] = detail["card_id"]
+        c["name"] = detail["name"]
+        c["upgrade"] = detail["upgrade"]
+        c["customized"] = _customized(crop)
+        learn_grid_card(crop, detail["card_id"])
+        changed = True
+        log.info(
+            "牌组一览：第 %d 格图库未认出，点开详情认出「%s」（%s +%d）并已学习缩略图",
+            c["index"] + 1,
+            detail["name"],
+            detail["card_id"],
+            detail["upgrade"],
+        )
+    if changed:
+        page.update(_finish(cards, page.get("deck_size"), []))
+    return page
 
 
 def _to_end(shoot, swipe, sleep, clock, *, up: bool):

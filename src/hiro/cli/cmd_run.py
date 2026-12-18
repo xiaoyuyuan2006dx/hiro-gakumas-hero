@@ -188,11 +188,13 @@ def _check_memory_freshness(plan_path: Path, home: Path) -> None:
         if len(times) < len(used):
             return
         scanned = min(times)
+        latest_scanned = max(times)
     else:
         history = st.history("memories")
         if not history:
             return
         scanned = history[0]["scanned_at"]
+        latest_scanned = scanned
     try:
         scanned_ts = datetime.strptime(scanned, "%Y-%m-%d %H:%M:%S").timestamp()
     except ValueError:
@@ -217,10 +219,10 @@ def _check_memory_freshness(plan_path: Path, home: Path) -> None:
             f"回忆库存扫描于 {scanned}，之后已完成 {len(played)} 局培育（约新增 {new} 份回忆，列表位置变化较多）",
             "请先在「资料库 → 扫描」重扫回忆，并在「编成方案」页重新生成方案",
         )
-    if (plan.get("created") or "") < scanned:
+    if (plan.get("created") or "") < latest_scanned:
         raise CliError(
             "plan_stale",
-            f"当前编成方案早于最新回忆扫描（{scanned}），列表位置已过期",
+            f"当前编成方案早于最新回忆扫描（{latest_scanned}），列表位置已过期",
             "请前往「编成方案」页重新生成方案",
         )
 

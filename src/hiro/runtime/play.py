@@ -332,7 +332,7 @@ def run(args, session) -> int:
 
     formation_env.apply_formation_plan(args.idol)
     # 本战不走编成步骤（opening.prepare 本战分支只核对选拔回忆），不要编成号：原来一律要，只开本战又没方案时一启动就退出码 2，
-    # 界面上看是「点了开始没反应 / 要填编成号」（群友 12-03 群反馈）
+    # 界面上看是「点了开始没反应 / 要填编成号」（PUBじ 12-03 群反馈）
     needs_sets = args.command == "new" and getattr(args, "mode", "qualify") != "main"
     if needs_sets and (formation_env.SUPPORT_SET is None or formation_env.MEMORY_SET is None):
         outcome.stop("new 开局要编成号：设 HIRO_SUPPORT_SET / HIRO_MEMORY_SET，或先生成开局编成方案", kind="usage")

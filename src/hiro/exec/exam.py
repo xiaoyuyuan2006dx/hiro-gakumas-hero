@@ -826,7 +826,9 @@ def _card_move_page(img) -> bool:
     cands = [{"index": i, "card_id": c.get("card_id"), "upgrade": c.get("upgrade")} for i, c in enumerate(cards)]
     s = _RUN.get("session")
     base = getattr(s, "state", None) if s is not None else None
-    pf = {"destination": src.get("dest"), "count": src.get("count") or 1, "title": card_move.MOVE,
+    title_text = card_move.title(img) or card_move.MOVE
+    dest = src.get("dest") or card_move.dest_from_title(title_text)
+    pf = {"destination": dest, "count": src.get("count") or 1, "title": title_text,
           "candidates": cands, "source": src.get("what")}  # fmt: skip
     if pf["destination"] not in CARD_MOVE_DESTS:
         # 目的地推不出（触发它的不是刚执行的动作：P 道具 / 回合开始效果…，或主数据没有）：card_move 会按老办法选最后一张，
@@ -837,7 +839,7 @@ def _card_move_page(img) -> bool:
     state = replace(base, page_fields=pf) if base is not None else GameState(page_fields=pf)
     d = _card_move_deciders().decide("EXAM_CARD_MOVE", state)
     picks = list((d.action.args or {}).get("pick_indexes") or [])  # WAIT 等没有 pick_indexes：选不出来
-    logger.info("技能卡移动页（来源 %s → %s）：候选 %s；决策 %s：%s", src.get("what") or "未知", src.get("dest") or "未识别",
+    logger.info("技能卡移动页（来源 %s → %s）：候选 %s；决策 %s：%s", src.get("what") or "未知", dest or "未识别",
                 [f"{c.get('name') or c.get('card_id')}" for c in cards], d.source, d.reason)  # fmt: skip
     if s is not None:
         try:

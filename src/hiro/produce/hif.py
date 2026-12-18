@@ -2770,7 +2770,7 @@ class HifCore:
             scene = self._settle_exam_scene(scene)
         if scene == "HIF_EXAM" and self.scenario == "qualify":
             # 界面续跑 H.I.F 一律带 --mode qualify（不知道停在哪一段）：只开本战续跑时本战考试被标成 qualify-N、
-            # 按选拔出牌（群友 12-03 群反馈）。考试顶部是本战 3 人名次条（没有突破线）就切到本战
+            # 按选拔出牌（Bjan 12-03 群反馈）。考试顶部是本战 3 人名次条（没有突破线）就切到本战
             # 只看名次条（is_finals_strip 不走 OCR / 主数据）：OCR 测试集 23 张选拔考试帧、25 张本战帧全判对
             try:
                 from hiro.vision.hif import is_finals_strip
