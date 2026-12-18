@@ -76,3 +76,86 @@ def test_hif_exam_lists_multiplier_source(tmp_path):
     assert e["permil"]["source"] == "推算" and e["permil"]["final"] == {"Vo": 14130, "Da": 12470, "Vi": 10850}
     assert e["permil"]["anomalies"] == ["Da 读到 123702%，超出按三维推算的范围 290%–1660%，不用"]
     assert e["permil"]["notes"] and e["permil"]["notes"][0].startswith("Vo 读到 1589%")
+
+
+def test_build_exam_view_aligns_score_from_job_events_jsonl(tmp_path):
+    """末回合切入结算动画导致 steps.jsonl 缺少 HIF_EXAM_RESULT 时，从 jobs/<jid>/events.jsonl（含续跑 job）对齐真实结算分。"""
+    traces = tmp_path / "work" / "traces"
+    seg = traces / "20261217-233745-bd04"
+    seg.mkdir(parents=True)
+    steps = [
+        {
+            "seq": 10,
+            "t": 100.0,
+            "state": {"page": {"name": "HIF_EXAM"}, "exam": {"score": 800, "remaining_turns": 1}, "exam_session": {"label": "hajime-mid1"}},
+            "observation": {"page": {"name": "HIF_EXAM"}},
+            "decision": {"action": {"kind": "PlayCard", "args": {"slot": 0}}, "source": "bench"},
+        },
+        {
+            "seq": 20,
+            "t": 200.0,
+            "state": {"page": {"name": "HIF_EXAM"}, "exam": {"score": 5603, "remaining_turns": 1}, "exam_session": {"label": "hajime-final"}},
+            "observation": {"page": {"name": "HIF_EXAM"}},
+            "decision": {"action": {"kind": "PlayCard", "args": {"slot": 0}}, "source": "bench"},
+        },
+    ]
+    (seg / "steps.jsonl").write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+    # 续跑 job 目录名与 trace 基名不同，通过 job.json.params.trace 关联
+    job_dir = tmp_path / "jobs" / "20261217-235505-2cd2"
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(
+        json.dumps({"id": "20261217-235505-2cd2", "params": {"trace": "20261217-233745-bd04-r1"}}),
+        encoding="utf-8",
+    )
+    ev_lines = [
+        json.dumps({"seq": 1, "t": 110.0, "type": "log", "text": "[INFO] hajime-mid1 结算：第 2 名（816 Pt），过线"}, ensure_ascii=False),
+        json.dumps({"seq": 2, "t": 212.0, "type": "log", "text": "[INFO] hajime-final 结算：第 1 名（14356 Pt），过线"}, ensure_ascii=False),
+    ]
+    (job_dir / "events.jsonl").write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+
+    exams = report.exam_scores("20261217-233745-bd04", traces)
+    assert exams == [{"label": "hajime-mid1", "score": 816}, {"label": "hajime-final", "score": 14356}]
+
+
+def test_build_exam_view_aligns_score_from_recorder_events_jsonl(tmp_path):
+    """录像器 reports/runs/<ts>/events.jsonl 中的结构化 exam_result 也能对齐真实结算分，且与 job 日志去重。"""
+    import sys
+
+    sys.path.insert(0, str(report._viewer().__file__.rsplit("build_exam_view.py", 1)[0]))
+    import build_exam_view
+
+    traces = tmp_path / "work" / "traces"
+    seg = traces / "20261217-131055-eafc"
+    seg.mkdir(parents=True)
+    steps = [
+        {
+            "seq": 50,
+            "t": 1000.0,
+            "state": {"page": {"name": "HIF_EXAM"}, "exam": {"score": 27113, "remaining_turns": 1}, "exam_session": {"label": "hajime-final"}},
+            "observation": {"page": {"name": "HIF_EXAM"}},
+            "decision": {"action": {"kind": "PlayCard", "args": {"slot": 1}}, "source": "bench"},
+        }
+    ]
+    (seg / "steps.jsonl").write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+    run_dir = tmp_path / "work" / "reports" / "runs" / "20261217-131935"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text(
+        json.dumps({"seq": 186, "t": 1015.0, "kind": "exam_result", "exam": "hajime-final", "result": {"rank": 1, "score": 32392, "passed": True}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    job_dir = tmp_path / "jobs" / "20261217-131055-eafc"
+    job_dir.mkdir(parents=True)
+    (job_dir / "events.jsonl").write_text(
+        json.dumps({"seq": 1, "t": 100.0, "type": "log", "text": r"Decision log: reports\runs\20261217-131935；trace: traces\20261217-131055-eafc"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    data = build_exam_view.build("20261217-131055-eafc", traces)
+    assert len(data["exams"]) == 1
+    assert data["exams"][0]["final_score"] == 32392
+    assert data["exams"][0]["result"]["source"] == "events.jsonl"

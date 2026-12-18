@@ -2100,3 +2100,213 @@ def test_load_algo_rejects_stale_uinet_package_for_v2_model(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "gkbench.algos", SimpleNamespace(make=lambda spec: ok))
     assert A.load_algo("uinet", download=False) is ok
+
+
+def test_from_screen_plus_one_turn_does_not_regress_turn_or_shift_attrs():
+    """打出 +1 turn 牌（如 私がスター+）后 remaining 增大：逻辑 turn 不倒退、limit 动态增 1，后续回合属性不错位。"""
+    t = ScreenTracker([("p_card-a", 0)], trend=("Vo", "Da", "Vi"))
+    exam = {**exam_fields("hajime-final", idol="i_card-atbm-3-000", plan=3), "turns": 11}
+
+    # T1..T8（11 回合考试，T8 时 remaining=4）
+    for turn, rem, attr in (
+        (1, 11, "Da"),
+        (7, 5, "Vo"),
+        (8, 4, "Da"),
+    ):
+        st, mem = _state([_card(0, "p_card-a")], remaining=rem, turn=turn)
+        st.attr = attr
+        t.observe(st, mem)
+        obs, _ = from_screen(st, mem, st.legal_actions(), t, exam)
+        assert obs["exam"]["turn"] == turn and obs["exam"]["limit"] == 11
+
+    # T8 打出 私がスター+ 后：remaining 从 4 变成 5，memory.turn 保持 8
+    st_plus, mem_plus = _state([_card(0, "p_card-a")], remaining=5, turn=8)
+    st_plus.attr = "Da"
+    t.observe(st_plus, mem_plus)
+    obs_plus, _ = from_screen(st_plus, mem_plus, st_plus.legal_actions(), t, exam)
+    assert obs_plus["exam"]["turn"] == 8 and obs_plus["exam"]["limit"] == 12
+    assert obs_plus["exam"]["types"][7] == 2
+
+    # 继续推进到 T9..T12：实机倒数第 2 回合 (T11, rem=2) 为 Da，最终回合 (T12, rem=1) 为 Vo
+    for turn, rem, attr, want in (
+        (9, 4, "Vo", 1),
+        (10, 3, "Vo", 1),
+        (11, 2, "Da", 2),
+        (12, 1, "Vo", 1),
+    ):
+        st_n, mem_n = _state([_card(0, "p_card-a")], remaining=rem, turn=turn)
+        st_n.attr = attr
+        t.observe(st_n, mem_n)
+        obs_n, _ = from_screen(st_n, mem_n, st_n.legal_actions(), t, exam)
+        assert obs_n["exam"]["turn"] == turn and obs_n["exam"]["limit"] == 12
+        assert obs_n["exam"]["types"][turn - 1] == want
+
+
+def test_from_screen_overrides_mismatched_current_turn_attr(monkeypatch):
+    """生成 UIObs 前强校验当前回合属性必须与本帧画面实测 attr 一致，矛盾时以本帧实测覆盖。"""
+    t = ScreenTracker([("p_card-a", 0)], trend=("Vo", "Da", "Vi"))
+    st, mem = _state([_card(0, "p_card-a")], remaining=2, turn=10)
+    st.attr = "Da"
+    t.observe(st, mem)
+    monkeypatch.setattr(t, "types", lambda turn, limit, allocation=None: [1] * limit)
+    obs, _ = from_screen(st, mem, st.legal_actions(), t, exam_fields("hajime-final", idol=None, plan=3))
+    assert obs["exam"]["types"][obs["exam"]["turn"] - 1] == 2
+
+
+def test_tower_gnrpa_align_extends_turn_types_on_extra_turn(monkeypatch):
+    """+1 turn 进入第 12 回合时，TowerGnrpa._align 扩展 rx.turn_types 并写入第 12 回合属性。"""
+    from hiro.search import tower_algo as ta
+
+    monkeypatch.setattr("hiro.search.exam_env.turn_weights", lambda lo: {})
+    g = ta.TowerGnrpa.__new__(ta.TowerGnrpa)
+    g.lo = {}
+    g.stats = __import__("collections").Counter()
+    g.known = []
+    g.drawn = 0
+    g.seen_types = {}
+    g.rx = SimpleNamespace(
+        ended=False,
+        current_turn=12,
+        limit_turn=12,
+        turn_types=[1] * 11,
+        drinks=[],
+        zone=lambda z: [],
+        set_zone=lambda z, v: None,
+    )
+    obs = {
+        "exam": {"turn": 12, "types": [1] * 11 + [2]},
+        "hand": [],
+        "grave": [],
+        "lost": [],
+        "deck": [],
+        "num": {"score": 0, "stamina": 20, "block": 0},
+        "status": [],
+        "drinks": [],
+    }
+    g._align(obs)
+    assert len(g.rx.turn_types) == 12 and g.rx.turn_types[11] == 2
+
+
+@pytest.mark.bench_on
+def test_uinet_off_missing_permil_retries_and_builds_loadout(monkeypatch):
+    """exam_uinet_off=True 且首帧尚未读到倍率时：短暂等帧重抓倍率并直接拼出编成，不误报 ExamUnsupported。"""
+    from hiro.bench_bridge import tower as tw
+
+    monkeypatch.setenv("HIRO_BENCH_ADVISOR", "1")
+    monkeypatch.setenv("HIRO_UINET", "0")
+    monkeypatch.setenv("HIRO_BENCH_ALGO", "uinet")
+    monkeypatch.setenv("HIRO_EXAM_SEARCH_HAJIME", "final")
+    monkeypatch.setenv("HIRO_FORMATION_PLAN", "off")
+    monkeypatch.delenv("HIRO_EXAM_LOADOUT", raising=False)
+    monkeypatch.delenv("HIRO_EXAM_SEARCH_ALGO", raising=False)
+    monkeypatch.setattr(A, "PERMIL_WAIT_INTERVAL_S", 0.0)
+
+    row = {
+        "produceExamBattleConfigId": "bc",
+        "produceExamGimmickEffectGroupId": "",
+        "produceExamBattleNpcGroupId": "npc",
+        "rankThreshold": 3,
+        "baseScore": 0,
+        "forceEndScore": 0,
+        "voteCount": 0,
+        "isStaticNpcScore": False,
+        "number": 1,
+    }
+    monkeypatch.setattr("hiro.search.exam_env.audition_row", lambda idol, produce, rnd, number=None: row)
+    monkeypatch.setattr(
+        tw, "master", lambda: SimpleNamespace(battle_config=lambda cid: {"vocal": 30, "dance": 40, "visual": 30, "turn": 11})
+    )
+    monkeypatch.setattr(tw, "score_bonus_permils", lambda cid, p: [5720, 12930, 2960])
+    monkeypatch.setattr(
+        "hiro.search.loadout.run_loadout", lambda produce, plan: ({"items": (), "supports": (), "skills": ()}, [])
+    )
+    monkeypatch.setattr("hiro.bench_bridge.enchants.Enchants", _Facts)
+
+    class GuardedSearch(_Algo):
+        def begin(self, ctx):
+            if not (ctx.loadout or {}).get("produce_cards"):
+                raise RuntimeError("ExamUnsupported: 空编成不该进入搜索")
+
+    search = GuardedSearch(("play", 0))
+    monkeypatch.setattr(A, "load_algo", lambda s=None, **kw: search)
+
+    sess = SimpleNamespace(state=SimpleNamespace(produce={"mode": "produce-002", "params": {"Vo": 338, "Da": 1500, "Vi": 198}}, exam={}))
+    adv = A.BenchAdvisor(CAMPUS_HIRO)
+    assert adv.algo is None
+    adv.on_round_start(1, {"exam": "hajime-final", "idol": "i_card-x", "deck": [("p_card-a", 0)], "session": sess})
+
+    captures = iter([None, {"Da": 12930}])
+    monkeypatch.setattr(adv, "_capture_permil_frame", lambda: next(captures, None))
+
+    st, mem = _state([_card(0, "p_card-a")], remaining=11, turn=1)
+    st.attr_permils = {}
+    d = adv.decide(st, mem, None, [Action.from_legal(a) for a in st.legal_actions()])
+    assert d.source == "bench" and len(search.seen) == 1
+    assert adv.exam_loadout is not None and search.ctx.loadout["score_bonus_permils"] == [5720, 12930, 2960]
+
+
+@pytest.mark.bench_on
+def test_uinet_off_missing_permil_timeout_falls_back_without_exam_unsupported(monkeypatch):
+    """exam_uinet_off=True 且重抓仍未读到倍率：暂用规则并如实记录等待倍率原因，绝不把空编成传进 ExamGnrpa 误报 ExamUnsupported。"""
+    from hiro.bench_bridge import tower as tw
+
+    monkeypatch.setenv("HIRO_BENCH_ADVISOR", "1")
+    monkeypatch.setenv("HIRO_UINET", "0")
+    monkeypatch.setenv("HIRO_BENCH_ALGO", "uinet")
+    monkeypatch.setenv("HIRO_EXAM_SEARCH_HAJIME", "final")
+    monkeypatch.setenv("HIRO_FORMATION_PLAN", "off")
+    monkeypatch.delenv("HIRO_EXAM_LOADOUT", raising=False)
+    monkeypatch.delenv("HIRO_EXAM_SEARCH_ALGO", raising=False)
+    monkeypatch.setattr(A, "PERMIL_WAIT_INTERVAL_S", 0.0)
+
+    row = {
+        "produceExamBattleConfigId": "bc",
+        "produceExamGimmickEffectGroupId": "",
+        "produceExamBattleNpcGroupId": "npc",
+        "rankThreshold": 3,
+        "baseScore": 0,
+        "forceEndScore": 0,
+        "voteCount": 0,
+        "isStaticNpcScore": False,
+        "number": 1,
+    }
+    monkeypatch.setattr("hiro.search.exam_env.audition_row", lambda idol, produce, rnd, number=None: row)
+    monkeypatch.setattr(
+        tw, "master", lambda: SimpleNamespace(battle_config=lambda cid: {"vocal": 30, "dance": 40, "visual": 30, "turn": 11})
+    )
+    monkeypatch.setattr(tw, "score_bonus_permils", lambda cid, p: [5720, 12930, 2960])
+    monkeypatch.setattr(
+        "hiro.search.loadout.run_loadout", lambda produce, plan: ({"items": (), "supports": (), "skills": ()}, [])
+    )
+    monkeypatch.setattr("hiro.bench_bridge.enchants.Enchants", _Facts)
+
+    class GuardedSearch(_Algo):
+        def __init__(self, action):
+            super().__init__(action)
+            self.begun = 0
+
+        def begin(self, ctx):
+            self.begun += 1
+            if not (ctx.loadout or {}).get("produce_cards"):
+                raise AssertionError("空编成绝不能传给 ExamGnrpa.begin")
+
+    search = GuardedSearch(("play", 0))
+    monkeypatch.setattr(A, "load_algo", lambda s=None, **kw: search)
+
+    sess = SimpleNamespace(state=SimpleNamespace(produce={"mode": "produce-002", "params": {"Vo": 338, "Da": 1500, "Vi": 198}}, exam={}))
+    adv = A.BenchAdvisor(CAMPUS_HIRO)
+    adv.on_round_start(1, {"exam": "hajime-final", "idol": "i_card-x", "deck": [("p_card-a", 0)], "session": sess})
+    monkeypatch.setattr(adv, "_capture_permil_frame", lambda: None)
+
+    st, mem = _state([_card(0, "p_card-a")], remaining=11, turn=1)
+    st.attr_permils = {}
+    d1 = adv.decide(st, mem, None, [Action.from_legal(a) for a in st.legal_actions()])
+    assert d1.source != "bench" and search.begun == 0 and adv.exam_loadout is None
+    assert any("等待倍率字段稳定" in w and "已关闭 UINet" in w for w in d1.warnings)
+    assert not any("ExamUnsupported" in w for w in d1.warnings)
+
+    # 下一帧终于读到倍率：立即拼出编成并正常进入 ExamGnrpa
+    st2, mem2 = _state([_card(0, "p_card-a")], remaining=11, turn=1)
+    st2.attr_permils = {"Da": 12930}
+    d2 = adv.decide(st2, mem2, None, [Action.from_legal(a) for a in st2.legal_actions()])
+    assert d2.source == "bench" and search.begun == 1 and len(search.seen) == 1

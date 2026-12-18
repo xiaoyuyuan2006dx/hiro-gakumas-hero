@@ -241,6 +241,8 @@ class TowerGnrpa:
         if len(types) >= cur >= 1:
             seen[cur] = int(types[cur - 1])
         tt = [int(t) for t in rx.turn_types]
+        if cur > len(tt):
+            tt.extend([tt[-1] if tt else 1] * (cur - len(tt)))
         for t, a in seen.items():
             if 1 <= t <= len(tt):
                 tt[t - 1] = a

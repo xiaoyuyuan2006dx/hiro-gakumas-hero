@@ -170,3 +170,19 @@ def test_plugin_obs_does_not_touch_page():
     assert s2.page.frames == frames and s2.produce["stamina"] == 9
     s3 = reduce(s2, plugin_obs(2, "HIF_EXAM", {"hp": 3}))  # 插件说在别的页：不改页面、不填字段
     assert s3.page.name == "ACTION_SELECT" and s3.pending_page is None and not s3.exam
+
+
+def test_exam_and_practice_enter_hif_exam_without_debounce():
+    """EXAM / PRACTICE / PDRINK_MAX 直达 HIF_EXAM 时首帧立即切入并保留倍率，不触发 3 帧防抖丢字段。"""
+    for src in ("EXAM", "PRACTICE", "PDRINK_MAX"):
+        assert allowed(src, "HIF_EXAM")
+    assert not allowed("HIF_EXAM_RESULT", "HIF_EXAM")
+
+    for src in ("EXAM", "PRACTICE"):
+        s = reduce(GameState(), obs(1, src, {}))
+        s = reduce(s, obs(2, "HIF_EXAM", {"attr": "Da", "multiplier_permil": 14360, "remaining_turns": 11}))
+        assert s.page.name == "HIF_EXAM"
+        assert s.pending_page is None
+        assert s.exam["attr"] == "Da"
+        assert s.exam["multiplier_permil"] == 14360
+        assert not any("不在转移图" in c for c in s.conflicts)

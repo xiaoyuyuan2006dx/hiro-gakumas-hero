@@ -28,6 +28,241 @@ THUMB_W = 270
 EXAM_PAGES = {"HIF_EXAM"}
 # TOWER_EXAM_RESULT：偶像之路名次页的结算分（N306）
 RESULT_PAGES = {"HIF_EXAM_RESULT", "HIF_FINALS_RANKING", "TOWER_EXAM_RESULT"}
+_SETTLE_LOG_RE = re.compile(
+    r"(?:^|[\s\]])([A-Za-z0-9_#-]+)\s+结算：第\s*(\d+)\s*名[（(]\s*([\d,]+)\s*Pt\s*[）)]"
+    r"(?:[，,\s]*(过线|合格|不合格|没进前\s*\d+))?"
+)
+_DECISION_LOG_RE = re.compile(r"Decision log:\s*(reports[/\\]+runs[/\\]+[^；\s\"']+)")
+
+
+def _result_score(result: dict | None) -> int | None:
+    """从结算字典中提取分数（兼容 round_score / score / entries[me=True]）。"""
+    if not isinstance(result, dict):
+        return None
+    if result.get("round_score") is not None:
+        return result["round_score"]
+    if result.get("score") is not None:
+        return result["score"]
+    for ent in result.get("entries") or ():
+        if isinstance(ent, dict) and ent.get("me"):
+            if ent.get("round_score") is not None:
+                return ent["round_score"]
+            if ent.get("score") is not None:
+                return ent["score"]
+    return None
+
+
+def _discover_events_files(
+    base: str, traces: Path, segs: list[Path], events_files: list[Path] | None = None
+) -> list[Path]:
+    """收集本局相关的 events.jsonl（显式传入 / trace 段 / jobs 任务日志 / 录像器 runs）。"""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(p: Path | None) -> None:
+        if p is None or not p.is_file():
+            return
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            found.append(p)
+
+    for p in events_files or ():
+        add(Path(p))
+    for seg in segs:
+        add(seg / "events.jsonl")
+
+    seg_names = {base, *(seg.name for seg in segs)}
+    job_events: list[Path] = []
+    for jobs_dir in (traces.parent.parent / "jobs", traces.parent / "jobs"):
+        if not jobs_dir.is_dir():
+            continue
+        for name in seg_names:
+            ev = jobs_dir / name / "events.jsonl"
+            if ev.is_file():
+                add(ev)
+                job_events.append(ev)
+        try:
+            for jd in jobs_dir.iterdir():
+                if not jd.is_dir():
+                    continue
+                jp = jd / "job.json"
+                if not jp.is_file():
+                    continue
+                try:
+                    doc = json.loads(jp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                tr = ((doc.get("params") or {}).get("trace") or "").strip()
+                if tr and re.sub(r"-r\d+$", "", tr) == base:
+                    ev = jd / "events.jsonl"
+                    if ev.is_file():
+                        add(ev)
+                        job_events.append(ev)
+        except OSError:
+            continue
+
+    log_texts: list[str] = []
+    for ev in job_events:
+        try:
+            with ev.open(encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "Decision log:" not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                        if isinstance(d, dict) and isinstance(d.get("text"), str):
+                            log_texts.append(d["text"])
+                            continue
+                    except ValueError:
+                        pass
+                    log_texts.append(line)
+        except OSError:
+            continue
+    for seg in segs:
+        live_log = traces.parent / "reports" / "live" / f"{seg.name}.log"
+        if live_log.is_file():
+            with contextlib.suppress(OSError):
+                log_texts.append(live_log.read_text(encoding="utf-8", errors="ignore"))
+    for text in log_texts:
+        for rel in dict.fromkeys(_DECISION_LOG_RE.findall(text)):
+            rel_norm = re.sub(r"[/\\]+", "/", rel)
+            for anchor in (traces.parent, traces.parent.parent, ROOT):
+                add(anchor / rel_norm / "events.jsonl")
+    return found
+
+
+def _parse_event_results(paths: list[Path]) -> list[dict]:
+    """解析 events.jsonl 中的考试结算记录（录像器 exam_result 与任务结算日志）。"""
+    raw: list[dict] = []
+    for p in paths:
+        try:
+            lines = p.open(encoding="utf-8")
+        except OSError:
+            continue
+        with lines:
+            for line in lines:
+                if "exam_result" not in line and "结算：" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("kind") == "exam_result" and d.get("exam"):
+                    res = d.get("result") or {}
+                    score = _result_score(res)
+                    if score is not None:
+                        raw.append(
+                            {
+                                "label": str(d["exam"]),
+                                "t": d.get("t"),
+                                "score": int(score),
+                                "rank": res.get("rank"),
+                                "passed": res.get("passed"),
+                                "structured": True,
+                            }
+                        )
+                    continue
+                text = d.get("text")
+                if isinstance(text, str) and (m := _SETTLE_LOG_RE.search(text)):
+                    label_str, rank_str, score_str, status_str = m.groups()
+                    passed = None
+                    if status_str in ("过线", "合格"):
+                        passed = True
+                    elif status_str and (status_str == "不合格" or status_str.startswith("没进前")):
+                        passed = False
+                    raw.append(
+                        {
+                            "label": label_str,
+                            "t": d.get("t"),
+                            "score": int(score_str.replace(",", "")),
+                            "rank": int(rank_str),
+                            "passed": passed,
+                            "structured": False,
+                        }
+                    )
+    raw.sort(key=lambda x: (0 if x["structured"] else 1, x["t"] if x["t"] is not None else float("inf")))
+    out: list[dict] = []
+    for item in raw:
+        dup = False
+        for prev in out:
+            if prev["label"] != item["label"] or prev["score"] != item["score"]:
+                continue
+            if prev["t"] is None or item["t"] is None or abs(prev["t"] - item["t"]) <= 15.0:
+                dup = True
+                break
+        if not dup:
+            out.append(item)
+    out.sort(key=lambda x: x["t"] if x["t"] is not None else float("inf"))
+    return out
+
+
+def _attach_event_results(
+    exams: list[dict], base: str, traces: Path, segs: list[Path], events_files: list[Path] | None = None
+) -> None:
+    """steps.jsonl 漏记 HIF_EXAM_RESULT 时，从 events.jsonl 补齐真实结算分。"""
+    if not any(e.get("steps") and _result_score(e.get("result")) is None for e in exams):
+        return
+    records = _parse_event_results(_discover_events_files(base, traces, segs, events_files=events_files))
+    if not records:
+        return
+    used: set[int] = set()
+    for idx, e in enumerate(exams):
+        steps = e.get("steps") or []
+        if not steps or _result_score(e.get("result")) is not None:
+            continue
+        label = str(e.get("label") or "")
+        base_label = label.split("#", 1)[0]
+        t_end = steps[-1].get("t")
+        nxt_start = None
+        for nxt in exams[idx + 1 :]:
+            if nxt.get("steps"):
+                nxt_start = nxt["steps"][0].get("t")
+                break
+        chosen = None
+        for allow_base in (False, True):
+            cands = []
+            for ri, ev in enumerate(records):
+                if ri in used:
+                    continue
+                ev_lab = ev["label"]
+                if not allow_base:
+                    if ev_lab != label:
+                        continue
+                elif ev_lab.split("#", 1)[0] != base_label:
+                    continue
+                if t_end is not None and ev["t"] is not None:
+                    hi = min(t_end + 600.0, nxt_start + 5.0) if nxt_start is not None else t_end + 600.0
+                    if not (t_end - 5.0 <= ev["t"] <= hi):
+                        continue
+                cands.append((ri, ev))
+            if cands:
+                if t_end is not None and any(ev["t"] is not None for _, ev in cands):
+                    chosen = min(
+                        cands,
+                        key=lambda pair: (
+                            abs(pair[1]["t"] - t_end) if pair[1]["t"] is not None else float("inf"),
+                            0 if pair[1]["structured"] else 1,
+                            pair[0],
+                        ),
+                    )
+                else:
+                    chosen = cands[0]
+                break
+        if chosen is not None:
+            ri, ev = chosen
+            used.add(ri)
+            e["result"] = {
+                "kind": "result",
+                "score": ev["score"],
+                "round_score": ev["score"],
+                "rank": ev["rank"],
+                "passed": ev["passed"],
+                "rank_line": None,
+                "entries": [],
+                "thumb": None,
+                "source": "events.jsonl",
+            }
 
 
 def exam_name(label: str | None) -> str:
@@ -202,13 +437,14 @@ def attach_blunders(data: dict, report: dict) -> None:
     data["blunders"] = {"name": report.get("name"), "total": len(items), "counts": counts, "items": items}
 
 
-def build(base: str, traces: Path) -> dict:
+def build(base: str, traces: Path, *, events_files: list[Path] | None = None) -> dict:
     exams: list[dict] = []
     cur: dict | None = None
     prev_rem = None
     pending_result: dict | None = None  # noqa: F841
     thumbs: dict = {}
-    for seg in _segments(traces, base):
+    segs = _segments(traces, base)
+    for seg in segs:
         for line in (seg / "steps.jsonl").open(encoding="utf-8"):
             try:
                 d = json.loads(line)
@@ -295,14 +531,14 @@ def build(base: str, traces: Path) -> dict:
                 # 按读数 / 说明页的说明（推算输入旧了等，不是识别异常）
                 pm.setdefault("notes", [])
                 pm["notes"] += [x for x in ex.get("permil_notes") or [] if x not in pm["notes"]]
+    _attach_event_results(exams, base, traces, segs, events_files=events_files)
     for e in exams:
         e["turns"] = _turns(e["steps"])
         last = e["steps"][-1] if e["steps"] else {}
-        e["final_score"] = (
-            (e["result"] or {}).get("round_score") or (e["result"] or {}).get("score") or last.get("score")
-        )
+        res_score = _result_score(e.get("result"))
+        e["final_score"] = res_score if res_score is not None else last.get("score")
     hidden = False  # 2026-11-25 插件架构：任一段用过数据来源插件给的隐藏信息就在标题上标出来
-    for seg in _segments(traces, base):
+    for seg in segs:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             hidden = hidden or bool(json.loads((seg / "plugins.json").read_text(encoding="utf-8")).get("uses_hidden"))
     return {

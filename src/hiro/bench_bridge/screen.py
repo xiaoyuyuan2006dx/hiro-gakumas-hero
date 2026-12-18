@@ -138,6 +138,9 @@ class ScreenTracker:
         self.trend = tuple(trend or ())
         self.attrs: dict[int, str] = {}
         self.turn: int | None = None
+        self.last_remaining: int | None = None
+        self.extra_turns: int = 0
+        self.max_turn: int = 0
         self.hand: list[list] = []  # [看到的 key, 原始 key]
         self.played: list[dict] = []
         self.extra_plays: dict[int, int] = {}  # 回合 → 确定多出的出牌次数（自己打出的卡给的，见 Enchants.plays_added）
@@ -186,7 +189,20 @@ class ScreenTracker:
     def _leave(self, base: tuple, once: bool) -> None:
         (self.lost if once else self.grave)[base] += 1
 
+    def track_remaining(self, remaining: int | None) -> int:
+        """追踪剩余回合数；同一场中剩余回合增大（如打出 私がスター+ 等 +1 turn 牌）时累计 extra_turns。"""
+        if remaining is None:
+            return self.extra_turns
+        rem = int(remaining)
+        if rem <= 0:
+            return self.extra_turns
+        if self.last_remaining is not None and rem > self.last_remaining:
+            self.extra_turns += rem - self.last_remaining
+        self.last_remaining = rem
+        return self.extra_turns
+
     def observe(self, state: Any, memory: Any) -> None:
+        self.track_remaining(getattr(state, "remaining_turns", None))
         turn = int(getattr(memory, "turn", 0) or 0)
         shown = [_key(c.card_id, c.upgrade) for c in state.hand if c.card_id]
         if getattr(state, "attr", None) and turn:
@@ -383,14 +399,23 @@ def from_screen(state: Any, memory: Any, legal: list, tracker: ScreenTracker, ex
     """画面读数 → UIObs。返回 (UIObs, 饮料下标 → 画面饮料槽位)。legal 是 hiro 的合法动作键（play:i / drink:j / skip）。
     exam 里有 turns（偶像之路编成给的回合数）时：limit 固定、turn = limit − 残りターン + 1（不靠本场计数，中途重启也对）；
     有 permil_fixed 时三属性倍率用它（画面一次只显示当前属性那一项）；max_stamina 读不到时用 exam 的。"""
-    turn = max(1, int(getattr(memory, "turn", 0) or 1))
+    mem_turn = max(1, int(getattr(memory, "turn", 0) or 1))
     remaining = getattr(state, "remaining_turns", None)
+    extra = tracker.track_remaining(remaining)
     if exam.get("turns"):
-        limit = int(exam["turns"])
+        limit = int(exam["turns"]) + extra
+        turn = max(1, limit - int(remaining) + 1) if remaining else mem_turn
+        if tracker.max_turn:
+            turn = max(turn, tracker.max_turn)
         if remaining:
-            turn = max(1, limit - int(remaining) + 1)
+            limit = max(limit, turn + int(remaining) - 1)
     else:
+        turn = max(mem_turn, tracker.max_turn) if tracker.max_turn else mem_turn
         limit = turn + int(remaining) - 1 if remaining else max(turn, len(tracker.attrs) or turn)
+    tracker.max_turn = max(tracker.max_turn, turn)
+    cur_attr = getattr(state, "attr", None)
+    if cur_attr in ATTR_TYPE:
+        tracker.attrs[turn] = cur_attr
     pm = dict(exam.get("permil_default") or {})  # 开考第一步还没读到倍率时：记下的 / 参考值
     pm.update({k: v for k, v in (getattr(state, "attr_permils", None) or {}).items() if v})
     if exam.get("permil_resolved"):
@@ -424,6 +449,18 @@ def from_screen(state: Any, memory: Any, legal: list, tracker: ScreenTracker, ex
             lg = [a for a in lg if a != ["play", c.slot]]
             logger.info("出不了 %s：%s（画面上卡没变灰，按代价排除）", c.card_id, why)
         hand.append({"id": c.card_id, "u": int(u or 0), "p": int(c.slot in plays)})
+    types = [] if exam.get("lesson") else tracker.types(turn, limit, exam.get("allocation"))
+    if not exam.get("lesson") and cur_attr in ATTR_TYPE and 1 <= turn <= len(types):
+        want_type = ATTR_TYPE[cur_attr]
+        if types[turn - 1] != want_type:
+            logger.warning(
+                "UIObs 第 %d 回合属性与本帧画面实测不一致（表=%s，画面=%s/%s），以本帧实测覆盖",
+                turn,
+                types[turn - 1],
+                cur_attr,
+                want_type,
+            )
+            types[turn - 1] = want_type
     obs = {
         "v": SCHEMA,
         "exam": {
@@ -431,7 +468,7 @@ def from_screen(state: Any, memory: Any, legal: list, tracker: ScreenTracker, ex
             "idol": idol_card_id(exam.get("idol")),
             "turn": turn,
             "limit": limit,
-            "types": [] if exam.get("lesson") else tracker.types(turn, limit, exam.get("allocation")),
+            "types": types,
             "permil": [0, 0, 0] if exam.get("lesson") else permil,
             "crit": list(exam.get("crit") or [0, 0, 0]),
         },

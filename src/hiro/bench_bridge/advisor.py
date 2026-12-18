@@ -42,6 +42,8 @@ DECIDE_BUDGET_S = float(os.environ.get("HIRO_BENCH_BUDGET_S", "5"))
 # 2026-11-12 dmmt1 R1 21.6 万后离线重放 dmmw1：跟踪大多步按画面重建，重建丢了打出的卡挂上的附魔；合成开局还带着
 # 模板那局的回忆 / P 道具附魔、山札里有模拟器自己随机的强化。引擎局面反而不如画面跟踪，先默认用画面。
 OBS_SOURCE = os.environ.get("HIRO_BENCH_OBS", "screen").strip().lower()
+PERMIL_WAIT_TRIES = 3  # exam_uinet_off 且画面尚未读到倍率时，短暂等帧重抓的最大次数
+PERMIL_WAIT_INTERVAL_S = 0.4  # 每次等帧重抓间隔秒数
 
 
 def _sha256(p: Path) -> str:
@@ -833,9 +835,12 @@ class BenchAdvisor:
                 return None
             pm, why = self._exam_permils()
             if pm is None:
-                # 倍率不全不能交给搜索（引擎会以为出牌不加分，初第二局中間 227 分）：这一步用 uinet，下一步画面读到了再拼
+                # 倍率不全不能交给搜索（引擎会以为出牌不加分，初第二局中間 227 分）：这一步用 uinet（关闭时等帧重抓倍率）
                 self._live_wait = why
-                logger.info("[%s] 倍率还不够拼编成（%s），这一步用 uinet", self.label, why)
+                if self.algo is None:
+                    logger.info("[%s] 倍率还不够拼编成（%s），等待画面读到倍率", self.label, why)
+                else:
+                    logger.info("[%s] 倍率还不够拼编成（%s），这一步用 uinet", self.label, why)
                 return None
             lo.update(score_bonus_permils=[int(pm.get(a) or 0) for a in ("Vo", "Da", "Vi")],
                       exam={"produce_exam_battle_config_id": row["produceExamBattleConfigId"],
@@ -1282,6 +1287,104 @@ class BenchAdvisor:
                                rng=self.rng, worlds=worlds, true_session=None, seed=None,
                                history=list(getattr(self, "_history", ())))  # fmt: skip
 
+    def _can_capture_frame(self) -> bool:
+        from hiro.devices import active
+
+        if active.active() or active._offline():
+            return True
+        shoot = getattr(self._session, "shoot", None)
+        if not callable(shoot):
+            return False
+        try:
+            from hiro.loop.session import _default_shoot
+
+            return shoot is not _default_shoot
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _capture_permil_frame(self) -> dict[str, int] | None:
+        from hiro.defaults.exam_state import read_screen, screen_fields
+        from hiro.devices import active
+
+        img = None
+        shoot = getattr(self._session, "shoot", None)
+        if callable(shoot):
+            try:
+                from hiro.loop.session import _default_shoot
+
+                use_session_shoot = shoot is not _default_shoot or active.active()
+            except Exception:  # noqa: BLE001
+                use_session_shoot = True
+            if use_session_shoot:
+                try:
+                    img = shoot()
+                except Exception:  # noqa: BLE001
+                    img = None
+        if img is None and (active.active() or active._offline()):
+            try:
+                img = active.device.screenshot()
+            except Exception:  # noqa: BLE001
+                img = None
+        if img is None:
+            return None
+        raw = read_screen(img)
+        if not isinstance(raw, dict):
+            return None
+        pm: dict[str, int] = {}
+        obs_fn = getattr(self._session, "observe", None)
+        if callable(obs_fn):
+            try:
+                fields = screen_fields(raw, self._session, img=img)
+                for k, v in (fields.get("attr_permil") or {}).items():
+                    if v:
+                        pm[k] = int(v)
+                if fields.get("attr") and fields.get("multiplier_permil"):
+                    pm[fields["attr"]] = int(fields["multiplier_permil"])
+            except Exception:  # noqa: BLE001
+                pass
+        if not pm:
+            for k, v in (raw.get("attr_permils") or {}).items():
+                if v:
+                    pm[k] = int(v)
+            attr = raw.get("attr")
+            if attr:
+                if raw.get("multiplier_permil"):
+                    pm[attr] = int(raw["multiplier_permil"])
+                elif raw.get("multiplier_pct"):
+                    pm[attr] = int(raw["multiplier_pct"]) * 10
+        return pm or None
+
+    def _retry_permils_for_loadout(self, obs: dict) -> int:
+        if (
+            "_capture_permil_frame" not in self.__dict__
+            and type(self)._capture_permil_frame is BenchAdvisor._capture_permil_frame
+            and not self._can_capture_frame()
+        ):
+            return 0
+        from hiro.devices import active
+
+        for attempt in range(1, PERMIL_WAIT_TRIES + 1):
+            if PERMIL_WAIT_INTERVAL_S > 0:
+                if active.active():
+                    active.sleep(PERMIL_WAIT_INTERVAL_S)
+                else:
+                    time.sleep(PERMIL_WAIT_INTERVAL_S)
+            pm = self._capture_permil_frame()
+            if pm:
+                self._seen_pm.update({k: v for k, v in pm.items() if v})
+                self._resolve_hif_permil()
+            self._live_wait = None
+            self.exam_loadout = self._live_exam_loadout(obs)
+            if self.exam_loadout is not None:
+                self._live_built = True
+                self._fix_obs(obs)
+                logger.info("[%s] 等帧重抓第 %d 次读到倍率，已拼出编成", self.label, attempt)
+                return attempt
+            if self._live_wait is None:
+                self._live_built = True
+                return attempt
+        return PERMIL_WAIT_TRIES
+
     def _fallback(self, state, memory, previews, legal, why: str) -> Decision:
         self.stats["rules"] += 1
         out = self.rules.decide(state, memory, previews, legal)
@@ -1324,6 +1427,30 @@ class BenchAdvisor:
                 self._live_wait = None
                 self.exam_loadout = self._live_exam_loadout(obs)
                 self._live_built = self._live_wait is None  # 在等倍率：下一步再拼
+            if (
+                self.exam_loadout is None
+                and self._live_wait is not None
+                and algo is not self.algo
+                and self.algo is None
+            ):
+                logger.info(
+                    "[%s] %s 正在等待倍率字段稳定（%s；已关闭 UINet），短暂等帧重抓",
+                    self.label,
+                    self.round_name,
+                    self._live_wait,
+                )
+                tries = self._retry_permils_for_loadout(obs)
+                if self.exam_loadout is None and self._live_wait is not None:
+                    wait_why = self._live_wait
+                    msg = (
+                        f"{self.round_name} 正在等待倍率字段稳定"
+                        f"（{wait_why}；已关闭 UINet，等帧重抓 {tries} 次仍未读到），这一步暂用规则"
+                    )
+                    logger.info("[%s] %s", self.label, msg)
+                    self.stats["rules"] += 1
+                    out = self.rules.decide(state, memory, previews, legal)
+                    out.warnings.append(msg)
+                    return out
             self._refresh_lesson()
             ctx = self._ctx(obs)
             step_note = ""
